@@ -1689,7 +1689,7 @@ fn raw_classify(score: f64) -> String {
         "active".into()
     } else if score > 0.12 {
         "present_moving".into()
-    } else if score > 0.04 {
+    } else if score > 0.06 {
         "present_still".into()
     } else {
         "absent".into()
@@ -1721,7 +1721,7 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
     }
 
     // 2. Subtract baseline and clamp.
-    let adjusted = (raw_motion - state.baseline_motion * 0.7).max(0.0);
+    let adjusted = (raw_motion - state.baseline_motion * 0.88).max(0.0);
 
     // 3. EMA smooth the adjusted score.
     state.smoothed_motion =
@@ -1766,7 +1766,7 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
             ns.baseline_motion * (1.0 - BASELINE_EMA_ALPHA) + raw_motion * BASELINE_EMA_ALPHA;
     }
 
-    let adjusted = (raw_motion - ns.baseline_motion * 0.7).max(0.0);
+    let adjusted = (raw_motion - ns.baseline_motion * 0.88).max(0.0);
 
     ns.smoothed_motion =
         ns.smoothed_motion * (1.0 - MOTION_EMA_ALPHA) + adjusted * MOTION_EMA_ALPHA;
