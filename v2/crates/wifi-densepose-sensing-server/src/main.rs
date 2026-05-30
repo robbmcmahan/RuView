@@ -1698,6 +1698,10 @@ fn raw_classify(score: f64) -> String {
 
 /// Debounce frames required before state transition (at ~10 FPS = ~0.4s).
 const DEBOUNCE_FRAMES: u32 = 4;
+/// Extra-long confirmation required to DROP to "absent" (~1.5s at 10 FPS).
+/// Asymmetric hysteresis: a brief weak-signal dip shouldn't flip a present
+/// room to empty, while becoming-present stays responsive.
+const ABSENT_DEBOUNCE_FRAMES: u32 = 15;
 /// EMA alpha for motion smoothing (~1s time constant at 10 FPS).
 const MOTION_EMA_ALPHA: f64 = 0.15;
 /// EMA alpha for slow-adapting baseline (~30s time constant at 10 FPS).
@@ -1715,7 +1719,10 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
     if state.baseline_frames < BASELINE_WARMUP {
         // During warm-up, aggressively learn the baseline.
         state.baseline_motion = state.baseline_motion * 0.9 + raw_motion * 0.1;
-    } else if raw_motion < state.smoothed_motion + 0.05 {
+    } else if state.current_motion_level == "absent" && raw_motion < state.smoothed_motion + 0.05 {
+        // Freeze the baseline whenever the room currently reads "present" so a
+        // motionless occupant cannot be slowly absorbed into the quiet-room floor.
+        // Only adapt the baseline while the room is confirmed empty.
         state.baseline_motion =
             state.baseline_motion * (1.0 - BASELINE_EMA_ALPHA) + raw_motion * BASELINE_EMA_ALPHA;
     }
@@ -1732,13 +1739,20 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
     let candidate = raw_classify(sm);
 
     // 5. Hysteresis debounce: require N consecutive frames agreeing on a new state.
+    //    Asymmetric — dropping to "absent" needs a longer confirmation so a brief
+    //    weak-signal dip can't flicker a present room to empty.
+    let needed = if candidate == "absent" {
+        ABSENT_DEBOUNCE_FRAMES
+    } else {
+        DEBOUNCE_FRAMES
+    };
     if candidate == state.current_motion_level {
         // Already in this state — reset debounce.
         state.debounce_counter = 0;
         state.debounce_candidate = candidate;
     } else if candidate == state.debounce_candidate {
         state.debounce_counter += 1;
-        if state.debounce_counter >= DEBOUNCE_FRAMES {
+        if state.debounce_counter >= needed {
             // Transition accepted.
             state.current_motion_level = candidate;
             state.debounce_counter = 0;
@@ -1749,9 +1763,11 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
         state.debounce_counter = 1;
     }
 
-    // 6. Write the smoothed result back into the classification.
+    // 6. Write the smoothed result back into the classification. Presence tracks
+    //    the debounced motion level (not the raw smoothed score) so it stays
+    //    consistent with the stabilized state.
     raw.motion_level = state.current_motion_level.clone();
-    raw.presence = sm > 0.03;
+    raw.presence = state.current_motion_level != "absent";
     raw.confidence = (0.4 + sm * 0.6).clamp(0.0, 1.0);
 }
 
@@ -1761,7 +1777,10 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
     ns.baseline_frames += 1;
     if ns.baseline_frames < BASELINE_WARMUP {
         ns.baseline_motion = ns.baseline_motion * 0.9 + raw_motion * 0.1;
-    } else if raw_motion < ns.smoothed_motion + 0.05 {
+    } else if ns.current_motion_level == "absent" && raw_motion < ns.smoothed_motion + 0.05 {
+        // Freeze the baseline whenever the room currently reads "present" so a
+        // motionless occupant cannot be slowly absorbed into the quiet-room floor.
+        // Only adapt the baseline while the room is confirmed empty.
         ns.baseline_motion =
             ns.baseline_motion * (1.0 - BASELINE_EMA_ALPHA) + raw_motion * BASELINE_EMA_ALPHA;
     }
@@ -1774,12 +1793,19 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
 
     let candidate = raw_classify(sm);
 
+    // Asymmetric hysteresis — dropping to "absent" needs a longer confirmation so
+    // a brief weak-signal dip can't flicker a present room to empty.
+    let needed = if candidate == "absent" {
+        ABSENT_DEBOUNCE_FRAMES
+    } else {
+        DEBOUNCE_FRAMES
+    };
     if candidate == ns.current_motion_level {
         ns.debounce_counter = 0;
         ns.debounce_candidate = candidate;
     } else if candidate == ns.debounce_candidate {
         ns.debounce_counter += 1;
-        if ns.debounce_counter >= DEBOUNCE_FRAMES {
+        if ns.debounce_counter >= needed {
             ns.current_motion_level = candidate;
             ns.debounce_counter = 0;
         }
@@ -1788,8 +1814,10 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
         ns.debounce_counter = 1;
     }
 
+    // Presence tracks the debounced motion level (not the raw smoothed score) so
+    // it stays consistent with the stabilized state.
     raw.motion_level = ns.current_motion_level.clone();
-    raw.presence = sm > 0.03;
+    raw.presence = ns.current_motion_level != "absent";
     raw.confidence = (0.4 + sm * 0.6).clamp(0.0, 1.0);
 }
 
