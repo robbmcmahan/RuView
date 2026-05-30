@@ -1696,6 +1696,35 @@ fn raw_classify(score: f64) -> String {
     }
 }
 
+/// Schmitt-trigger lower bound: once a room reads "present", its smoothed score
+/// must fall BELOW this (clearly under the 0.06 present-entry threshold) before
+/// it can drop to "absent". The 0.035–0.06 dead-band keeps a motionless occupant
+/// — whose score straddles 0.06 — from flapping present↔absent. Empty rooms are
+/// unaffected: they only enter "present" via the unchanged 0.06 entry threshold.
+const PRESENT_EXIT_THRESHOLD: f64 = 0.035;
+
+/// Classify a smoothed motion score with amplitude hysteresis. When the room is
+/// already present, the absent boundary drops to `PRESENT_EXIT_THRESHOLD`,
+/// creating a dead-band that prevents boundary-straddling flap.
+fn classify_with_hysteresis(score: f64, currently_present: bool) -> String {
+    if score > 0.25 {
+        "active".into()
+    } else if score > 0.12 {
+        "present_moving".into()
+    } else {
+        let floor = if currently_present {
+            PRESENT_EXIT_THRESHOLD
+        } else {
+            0.06
+        };
+        if score > floor {
+            "present_still".into()
+        } else {
+            "absent".into()
+        }
+    }
+}
+
 /// Debounce frames required before state transition (at ~10 FPS = ~0.4s).
 const DEBOUNCE_FRAMES: u32 = 4;
 /// Extra-long confirmation required to DROP to "absent" (~1.5s at 10 FPS).
@@ -1735,8 +1764,9 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
         state.smoothed_motion * (1.0 - MOTION_EMA_ALPHA) + adjusted * MOTION_EMA_ALPHA;
     let sm = state.smoothed_motion;
 
-    // 4. Classify from smoothed score.
-    let candidate = raw_classify(sm);
+    // 4. Classify from smoothed score, with amplitude hysteresis so a still
+    //    occupant straddling the 0.06 boundary doesn't flap to absent.
+    let candidate = classify_with_hysteresis(sm, state.current_motion_level != "absent");
 
     // 5. Hysteresis debounce: require N consecutive frames agreeing on a new state.
     //    Asymmetric — dropping to "absent" needs a longer confirmation so a brief
@@ -1791,7 +1821,9 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
         ns.smoothed_motion * (1.0 - MOTION_EMA_ALPHA) + adjusted * MOTION_EMA_ALPHA;
     let sm = ns.smoothed_motion;
 
-    let candidate = raw_classify(sm);
+    // Amplitude hysteresis: a present room only drops to absent below the
+    // dead-band floor, stopping a still occupant from flapping at 0.06.
+    let candidate = classify_with_hysteresis(sm, ns.current_motion_level != "absent");
 
     // Asymmetric hysteresis — dropping to "absent" needs a longer confirmation so
     // a brief weak-signal dip can't flicker a present room to empty.
