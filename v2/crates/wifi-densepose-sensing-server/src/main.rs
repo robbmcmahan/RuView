@@ -846,11 +846,21 @@ impl RollingP95 {
 pub(crate) struct RuntimeConfig {
     /// Divisor for multi-node person-count deduplication (sum / factor).
     pub dedup_factor: f64,
+    /// Per-node present/absent motion threshold override (node_id → threshold).
+    /// Empty map = every node uses the global default (0.06). Raise a noisy
+    /// node's floor above its empty-room jitter so an empty room reads
+    /// "absent". Tuned at runtime via `/api/v1/config/node-threshold` and
+    /// `/api/v1/config/calibrate-empty`. Persisted across restarts.
+    #[serde(default)]
+    pub node_thresholds: HashMap<u8, f64>,
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        Self { dedup_factor: 3.0 }
+        Self {
+            dedup_factor: 3.0,
+            node_thresholds: HashMap::new(),
+        }
     }
 }
 
@@ -996,6 +1006,10 @@ struct AppStateInner {
     /// Configurable at runtime via `POST /api/v1/config/dedup-factor` and
     /// `POST /api/v1/config/ground-truth`. Persisted across restarts.
     pub(crate) dedup_factor: f64,
+    /// Per-node present/absent threshold overrides (node_id → threshold).
+    /// Empty = global default 0.06. Set via `/api/v1/config/node-threshold`
+    /// and `/api/v1/config/calibrate-empty`. Persisted across restarts.
+    pub(crate) node_thresholds: HashMap<u8, f64>,
     /// Data directory for persisting runtime config (parent of `firmware_dir`).
     pub(crate) data_dir: std::path::PathBuf,
 }
@@ -1696,6 +1710,24 @@ fn raw_classify(score: f64) -> String {
     }
 }
 
+/// Like [`raw_classify`] but with a per-node configurable absent↔present_still
+/// cutoff. A noisy/weak-signal node (e.g. a far room at −87 dBm) can have its
+/// empty-room floor raised so jitter no longer reads as a phantom occupant,
+/// without touching the present_moving/active bands. `present_threshold`
+/// defaults to 0.06 (the global value) and is clamped below the 0.12
+/// present_moving boundary by the config endpoints.
+fn raw_classify_t(score: f64, present_threshold: f64) -> String {
+    if score > 0.25 {
+        "active".into()
+    } else if score > 0.12 {
+        "present_moving".into()
+    } else if score > present_threshold {
+        "present_still".into()
+    } else {
+        "absent".into()
+    }
+}
+
 /// Debounce frames required before state transition (at ~10 FPS = ~0.4s).
 const DEBOUNCE_FRAMES: u32 = 4;
 /// Extra-long confirmation required to DROP to "absent" (~1.5s at 10 FPS).
@@ -1773,7 +1805,12 @@ fn smooth_and_classify(state: &mut AppStateInner, raw: &mut ClassificationInfo, 
 
 /// Per-node variant of `smooth_and_classify` that operates on a `NodeState`
 /// instead of `AppStateInner` (issue #249).
-fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, raw_motion: f64) {
+fn smooth_and_classify_node(
+    ns: &mut NodeState,
+    raw: &mut ClassificationInfo,
+    raw_motion: f64,
+    present_threshold: Option<f64>,
+) {
     ns.baseline_frames += 1;
     if ns.baseline_frames < BASELINE_WARMUP {
         ns.baseline_motion = ns.baseline_motion * 0.9 + raw_motion * 0.1;
@@ -1791,7 +1828,7 @@ fn smooth_and_classify_node(ns: &mut NodeState, raw: &mut ClassificationInfo, ra
         ns.smoothed_motion * (1.0 - MOTION_EMA_ALPHA) + adjusted * MOTION_EMA_ALPHA;
     let sm = ns.smoothed_motion;
 
-    let candidate = raw_classify(sm);
+    let candidate = raw_classify_t(sm, present_threshold.unwrap_or(0.06));
 
     // Asymmetric hysteresis — dropping to "absent" needs a longer confirmation so
     // a brief weak-signal dip can't flicker a present room to empty.
@@ -4906,6 +4943,9 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                     // Clone adaptive model before mutable borrow of node_states
                     // to avoid unsafe raw pointer (review finding #2).
                     let adaptive_model_clone = s.adaptive_model.clone();
+                    // Read this node's present/absent threshold override (if any)
+                    // before the mutable node_states borrow below. None = global default.
+                    let node_threshold = s.node_thresholds.get(&node_id).copied();
 
                     let ns = s.node_states.entry(node_id).or_insert_with(NodeState::new);
                     // ADR-110 iter 19 — feed the per-node fps EMA from real
@@ -4933,7 +4973,7 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                         sub_variances,
                         raw_motion,
                     ) = extract_features_from_frame(&frame, &ns.frame_history, sample_rate_hz);
-                    smooth_and_classify_node(ns, &mut classification, raw_motion);
+                    smooth_and_classify_node(ns, &mut classification, raw_motion, node_threshold);
 
                     // Adaptive override using cloned model (safe, no raw pointers).
                     if let Some(ref model) = adaptive_model_clone {
@@ -6103,6 +6143,8 @@ async fn main() {
         p95_spectral_power: RollingP95::new(600, 60),
         // ADR-044 §5.3: runtime-configurable dedup factor (persisted).
         dedup_factor: runtime_config.dedup_factor,
+        // Per-node present/absent threshold overrides (persisted).
+        node_thresholds: runtime_config.node_thresholds.clone(),
         data_dir: data_dir.clone(),
     }));
 
@@ -6274,6 +6316,15 @@ async fn main() {
             get(config_get_dedup_factor).post(config_set_dedup_factor),
         )
         .route("/api/v1/config/ground-truth", post(config_set_ground_truth))
+        // Per-node present/absent threshold tuning + empty-room calibration.
+        .route(
+            "/api/v1/config/node-threshold",
+            get(config_get_node_thresholds).post(config_set_node_threshold),
+        )
+        .route(
+            "/api/v1/config/calibrate-empty",
+            post(config_calibrate_empty),
+        )
         // Static UI files
         .nest_service("/ui", ServeDir::new(&ui_path))
         // ADR-102: make the edge registry handle (Option<Arc<EdgeRegistry>>)
@@ -6693,16 +6744,124 @@ async fn config_set_dedup_factor(
     let mut s = state.write().await;
     s.dedup_factor = clamped;
     let data_dir = s.data_dir.clone();
+    let node_thresholds = s.node_thresholds.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor: clamped,
+            node_thresholds,
         },
     );
     Json(serde_json::json!({
         "status": "ok",
         "dedup_factor": clamped,
+    }))
+}
+
+/// `GET /api/v1/config/node-threshold` — read all per-node present/absent
+/// threshold overrides. Nodes not listed use the global default (0.06).
+async fn config_get_node_thresholds(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let s = state.read().await;
+    Json(serde_json::json!({
+        "default": 0.06,
+        "node_thresholds": s.node_thresholds,
+        "description": "Per-node absent↔present_still cutoff. Higher = less sensitive (a noisy empty room reads absent). Clamped 0.0–0.11.",
+    }))
+}
+
+/// `POST /api/v1/config/node-threshold` — set one node's present/absent cutoff.
+///
+/// Body: `{ "node_id": <u8>, "threshold": <f64> }`. Clamped 0.0–0.11 (must stay
+/// below the 0.12 present_moving band). Persisted across restarts.
+async fn config_set_node_threshold(
+    State(state): State<SharedState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let node_id = match body.get("node_id").and_then(|v| v.as_u64()) {
+        Some(id) => id as u8,
+        None => {
+            return Json(serde_json::json!({
+                "status": "error",
+                "error": "missing or invalid node_id",
+            }));
+        }
+    };
+    let threshold = body
+        .get("threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.06)
+        .clamp(0.0, 0.11);
+    let mut s = state.write().await;
+    s.node_thresholds.insert(node_id, threshold);
+    let data_dir = s.data_dir.clone();
+    let dedup_factor = s.dedup_factor;
+    let node_thresholds = s.node_thresholds.clone();
+    drop(s);
+    save_runtime_config(
+        &data_dir,
+        &RuntimeConfig {
+            dedup_factor,
+            node_thresholds,
+        },
+    );
+    Json(serde_json::json!({
+        "status": "ok",
+        "node_id": node_id,
+        "threshold": threshold,
+    }))
+}
+
+/// `POST /api/v1/config/calibrate-empty` — calibrate a node's empty-room floor.
+///
+/// Call ONLY when the room is confirmed empty. Samples the node's current
+/// smoothed motion (its empty-room jitter) and sets its present threshold just
+/// above that (`+margin`), so the empty-but-noisy room reads "absent" without
+/// losing real-presence sensitivity. Body: `{ "node_id": <u8>, "margin": <f64=0.02> }`.
+async fn config_calibrate_empty(
+    State(state): State<SharedState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let node_id = match body.get("node_id").and_then(|v| v.as_u64()) {
+        Some(id) => id as u8,
+        None => {
+            return Json(serde_json::json!({
+                "status": "error",
+                "error": "missing or invalid node_id",
+            }));
+        }
+    };
+    let margin = body.get("margin").and_then(|v| v.as_f64()).unwrap_or(0.02);
+    let mut s = state.write().await;
+    let current = match s.node_states.get(&node_id) {
+        Some(ns) => ns.smoothed_motion,
+        None => {
+            return Json(serde_json::json!({
+                "status": "error",
+                "error": format!("node {node_id} not seen yet — no live samples to calibrate"),
+            }));
+        }
+    };
+    let threshold = (current + margin).clamp(0.0, 0.11);
+    s.node_thresholds.insert(node_id, threshold);
+    let data_dir = s.data_dir.clone();
+    let dedup_factor = s.dedup_factor;
+    let node_thresholds = s.node_thresholds.clone();
+    drop(s);
+    save_runtime_config(
+        &data_dir,
+        &RuntimeConfig {
+            dedup_factor,
+            node_thresholds,
+        },
+    );
+    Json(serde_json::json!({
+        "status": "ok",
+        "node_id": node_id,
+        "measured_empty_motion": current,
+        "margin": margin,
+        "threshold": threshold,
+        "note": "node now reads absent below this motion level",
     }))
 }
 
@@ -6739,11 +6898,13 @@ async fn config_set_ground_truth(
     let clamped = optimal.clamp(1.0, 10.0);
     s.dedup_factor = clamped;
     let data_dir = s.data_dir.clone();
+    let node_thresholds = s.node_thresholds.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor: clamped,
+            node_thresholds,
         },
     );
     Json(serde_json::json!({
