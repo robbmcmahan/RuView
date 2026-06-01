@@ -853,6 +853,21 @@ pub(crate) struct RuntimeConfig {
     /// `/api/v1/config/calibrate-empty`. Persisted across restarts.
     #[serde(default)]
     pub node_thresholds: HashMap<u8, f64>,
+    /// Presence HOLD/latch window in seconds. Once a node reads present, it
+    /// stays present until this many seconds of *continuous* absent candidates
+    /// elapse — any motion blip resets the timer. Bridges still-spells so a
+    /// motionless occupant (whose CSI signal decays into the empty-room floor)
+    /// doesn't drop to absent between movements. 0 = disabled (falls back to the
+    /// ~1.5 s asymmetric absent debounce). Tuned via `/api/v1/config/present-hold`.
+    #[serde(default = "default_present_hold_secs")]
+    pub present_hold_secs: f64,
+}
+
+/// Default presence-hold window (seconds). Living-room occupants typically
+/// shift at least this often, so 45 s keeps a room lit through normal stillness
+/// without false-positiving a vacated room.
+fn default_present_hold_secs() -> f64 {
+    45.0
 }
 
 impl Default for RuntimeConfig {
@@ -860,6 +875,7 @@ impl Default for RuntimeConfig {
         Self {
             dedup_factor: 3.0,
             node_thresholds: HashMap::new(),
+            present_hold_secs: default_present_hold_secs(),
         }
     }
 }
@@ -1010,6 +1026,11 @@ struct AppStateInner {
     /// Empty = global default 0.06. Set via `/api/v1/config/node-threshold`
     /// and `/api/v1/config/calibrate-empty`. Persisted across restarts.
     pub(crate) node_thresholds: HashMap<u8, f64>,
+    /// Presence HOLD/latch window in seconds (ADR-044 §5.3). Keeps a node
+    /// present until this many seconds of continuous absent candidates elapse,
+    /// so a motionless occupant doesn't drop to absent between movements.
+    /// 0 = disabled. Set via `/api/v1/config/present-hold`. Persisted.
+    pub(crate) present_hold_secs: f64,
     /// Data directory for persisting runtime config (parent of `firmware_dir`).
     pub(crate) data_dir: std::path::PathBuf,
 }
@@ -1810,6 +1831,7 @@ fn smooth_and_classify_node(
     raw: &mut ClassificationInfo,
     raw_motion: f64,
     present_threshold: Option<f64>,
+    present_hold_secs: f64,
 ) {
     ns.baseline_frames += 1;
     if ns.baseline_frames < BASELINE_WARMUP {
@@ -1830,10 +1852,27 @@ fn smooth_and_classify_node(
 
     let candidate = raw_classify_t(sm, present_threshold.unwrap_or(0.06));
 
+    // Presence HOLD/latch: convert the configured hold window (seconds) to
+    // frames using this node's measured CSI frame rate (falls back to the
+    // nominal 10 Hz until the fps EMA has ≥5 samples). A motionless occupant's
+    // signal decays into the empty-room floor, so without a hold a present room
+    // would flicker to absent the moment they stop moving. Because the absent
+    // debounce only fires on *consecutive* absent frames (any motion blip resets
+    // the counter below), a long hold keeps the room lit across normal
+    // still-spells and only releases after a genuine, sustained vacancy.
+    let fps = if ns.csi_fps_samples >= 5 && ns.csi_fps_ema > 1.0 {
+        ns.csi_fps_ema
+    } else {
+        10.0
+    };
+    let hold_frames = (present_hold_secs.max(0.0) * fps).round() as u32;
+
     // Asymmetric hysteresis — dropping to "absent" needs a longer confirmation so
-    // a brief weak-signal dip can't flicker a present room to empty.
+    // a brief weak-signal dip can't flicker a present room to empty. The presence
+    // hold extends this further: at least the ~1.5 s debounce, or the full hold
+    // window, whichever is longer (hold = 0 ⇒ original debounce behavior).
     let needed = if candidate == "absent" {
-        ABSENT_DEBOUNCE_FRAMES
+        ABSENT_DEBOUNCE_FRAMES.max(hold_frames)
     } else {
         DEBOUNCE_FRAMES
     };
@@ -4946,6 +4985,9 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                     // Read this node's present/absent threshold override (if any)
                     // before the mutable node_states borrow below. None = global default.
                     let node_threshold = s.node_thresholds.get(&node_id).copied();
+                    // Presence hold/latch window (seconds) — read before the
+                    // mutable node_states borrow below. 0 = disabled.
+                    let present_hold_secs = s.present_hold_secs;
 
                     let ns = s.node_states.entry(node_id).or_insert_with(NodeState::new);
                     // ADR-110 iter 19 — feed the per-node fps EMA from real
@@ -4973,7 +5015,13 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                         sub_variances,
                         raw_motion,
                     ) = extract_features_from_frame(&frame, &ns.frame_history, sample_rate_hz);
-                    smooth_and_classify_node(ns, &mut classification, raw_motion, node_threshold);
+                    smooth_and_classify_node(
+                        ns,
+                        &mut classification,
+                        raw_motion,
+                        node_threshold,
+                        present_hold_secs,
+                    );
 
                     // Adaptive override using cloned model (safe, no raw pointers).
                     if let Some(ref model) = adaptive_model_clone {
@@ -6145,6 +6193,8 @@ async fn main() {
         dedup_factor: runtime_config.dedup_factor,
         // Per-node present/absent threshold overrides (persisted).
         node_thresholds: runtime_config.node_thresholds.clone(),
+        // Presence hold/latch window in seconds (persisted).
+        present_hold_secs: runtime_config.present_hold_secs,
         data_dir: data_dir.clone(),
     }));
 
@@ -6324,6 +6374,11 @@ async fn main() {
         .route(
             "/api/v1/config/calibrate-empty",
             post(config_calibrate_empty),
+        )
+        // Presence hold/latch window — keeps a room present across still-spells.
+        .route(
+            "/api/v1/config/present-hold",
+            get(config_get_present_hold).post(config_set_present_hold),
         )
         // Static UI files
         .nest_service("/ui", ServeDir::new(&ui_path))
@@ -6745,12 +6800,14 @@ async fn config_set_dedup_factor(
     s.dedup_factor = clamped;
     let data_dir = s.data_dir.clone();
     let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor: clamped,
             node_thresholds,
+            present_hold_secs,
         },
     );
     Json(serde_json::json!({
@@ -6797,12 +6854,14 @@ async fn config_set_node_threshold(
     let data_dir = s.data_dir.clone();
     let dedup_factor = s.dedup_factor;
     let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor,
             node_thresholds,
+            present_hold_secs,
         },
     );
     Json(serde_json::json!({
@@ -6847,12 +6906,14 @@ async fn config_calibrate_empty(
     let data_dir = s.data_dir.clone();
     let dedup_factor = s.dedup_factor;
     let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor,
             node_thresholds,
+            present_hold_secs,
         },
     );
     Json(serde_json::json!({
@@ -6862,6 +6923,49 @@ async fn config_calibrate_empty(
         "margin": margin,
         "threshold": threshold,
         "note": "node now reads absent below this motion level",
+    }))
+}
+
+/// `GET /api/v1/config/present-hold` — read the presence hold/latch window.
+async fn config_get_present_hold(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let s = state.read().await;
+    Json(serde_json::json!({
+        "present_hold_secs": s.present_hold_secs,
+        "description": "Seconds a node stays present after the last detected motion. Bridges still-spells so a motionless occupant doesn't drop to absent between movements. 0 = disabled (falls back to the ~1.5s absent debounce). Any motion resets the timer.",
+    }))
+}
+
+/// `POST /api/v1/config/present-hold` — set the presence hold/latch window.
+///
+/// Body: `{ "seconds": <f64> }`. Clamped 0.0–600.0 (0 = disabled). Applies to
+/// every node and is persisted across restarts.
+async fn config_set_present_hold(
+    State(state): State<SharedState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let seconds = body
+        .get("seconds")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(45.0)
+        .clamp(0.0, 600.0);
+    let mut s = state.write().await;
+    s.present_hold_secs = seconds;
+    let data_dir = s.data_dir.clone();
+    let dedup_factor = s.dedup_factor;
+    let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
+    drop(s);
+    save_runtime_config(
+        &data_dir,
+        &RuntimeConfig {
+            dedup_factor,
+            node_thresholds,
+            present_hold_secs,
+        },
+    );
+    Json(serde_json::json!({
+        "status": "ok",
+        "present_hold_secs": seconds,
     }))
 }
 
@@ -6899,12 +7003,14 @@ async fn config_set_ground_truth(
     s.dedup_factor = clamped;
     let data_dir = s.data_dir.clone();
     let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
     drop(s);
     save_runtime_config(
         &data_dir,
         &RuntimeConfig {
             dedup_factor: clamped,
             node_thresholds,
+            present_hold_secs,
         },
     );
     Json(serde_json::json!({
