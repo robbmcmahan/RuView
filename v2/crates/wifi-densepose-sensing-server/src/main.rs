@@ -861,6 +861,12 @@ pub(crate) struct RuntimeConfig {
     /// ~1.5 s asymmetric absent debounce). Tuned via `/api/v1/config/present-hold`.
     #[serde(default = "default_present_hold_secs")]
     pub present_hold_secs: f64,
+    /// Per-node presence-hold override in seconds (node_id → hold). Empty map =
+    /// every node uses the global `present_hold_secs`. Lets a sit-still room
+    /// (living room) hold long while a transit room (office) clears fast.
+    /// Tuned via `/api/v1/config/node-present-hold`. Persisted across restarts.
+    #[serde(default)]
+    pub node_present_hold: HashMap<u8, f64>,
 }
 
 /// Default presence-hold window (seconds). Living-room occupants typically
@@ -876,6 +882,7 @@ impl Default for RuntimeConfig {
             dedup_factor: 3.0,
             node_thresholds: HashMap::new(),
             present_hold_secs: default_present_hold_secs(),
+            node_present_hold: HashMap::new(),
         }
     }
 }
@@ -1031,6 +1038,10 @@ struct AppStateInner {
     /// so a motionless occupant doesn't drop to absent between movements.
     /// 0 = disabled. Set via `/api/v1/config/present-hold`. Persisted.
     pub(crate) present_hold_secs: f64,
+    /// Per-node presence-hold overrides (node_id → seconds). Empty = use the
+    /// global `present_hold_secs`. Set via `/api/v1/config/node-present-hold`.
+    /// Persisted across restarts.
+    pub(crate) node_present_hold: HashMap<u8, f64>,
     /// Data directory for persisting runtime config (parent of `firmware_dir`).
     pub(crate) data_dir: std::path::PathBuf,
 }
@@ -4986,8 +4997,13 @@ async fn udp_receiver_task(state: SharedState, udp_port: u16) {
                     // before the mutable node_states borrow below. None = global default.
                     let node_threshold = s.node_thresholds.get(&node_id).copied();
                     // Presence hold/latch window (seconds) — read before the
-                    // mutable node_states borrow below. 0 = disabled.
-                    let present_hold_secs = s.present_hold_secs;
+                    // mutable node_states borrow below. 0 = disabled. Per-node
+                    // override wins, else the global default.
+                    let present_hold_secs = s
+                        .node_present_hold
+                        .get(&node_id)
+                        .copied()
+                        .unwrap_or(s.present_hold_secs);
 
                     let ns = s.node_states.entry(node_id).or_insert_with(NodeState::new);
                     // ADR-110 iter 19 — feed the per-node fps EMA from real
@@ -6195,6 +6211,8 @@ async fn main() {
         node_thresholds: runtime_config.node_thresholds.clone(),
         // Presence hold/latch window in seconds (persisted).
         present_hold_secs: runtime_config.present_hold_secs,
+        // Per-node presence-hold overrides (persisted).
+        node_present_hold: runtime_config.node_present_hold.clone(),
         data_dir: data_dir.clone(),
     }));
 
@@ -6379,6 +6397,11 @@ async fn main() {
         .route(
             "/api/v1/config/present-hold",
             get(config_get_present_hold).post(config_set_present_hold),
+        )
+        // Per-node presence-hold override — long for sit-still rooms, short for transit.
+        .route(
+            "/api/v1/config/node-present-hold",
+            get(config_get_node_present_hold).post(config_set_node_present_hold),
         )
         // Static UI files
         .nest_service("/ui", ServeDir::new(&ui_path))
@@ -6801,6 +6824,7 @@ async fn config_set_dedup_factor(
     let data_dir = s.data_dir.clone();
     let node_thresholds = s.node_thresholds.clone();
     let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
@@ -6808,6 +6832,7 @@ async fn config_set_dedup_factor(
             dedup_factor: clamped,
             node_thresholds,
             present_hold_secs,
+            node_present_hold,
         },
     );
     Json(serde_json::json!({
@@ -6855,6 +6880,7 @@ async fn config_set_node_threshold(
     let dedup_factor = s.dedup_factor;
     let node_thresholds = s.node_thresholds.clone();
     let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
@@ -6862,6 +6888,7 @@ async fn config_set_node_threshold(
             dedup_factor,
             node_thresholds,
             present_hold_secs,
+            node_present_hold,
         },
     );
     Json(serde_json::json!({
@@ -6907,6 +6934,7 @@ async fn config_calibrate_empty(
     let dedup_factor = s.dedup_factor;
     let node_thresholds = s.node_thresholds.clone();
     let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
@@ -6914,6 +6942,7 @@ async fn config_calibrate_empty(
             dedup_factor,
             node_thresholds,
             present_hold_secs,
+            node_present_hold,
         },
     );
     Json(serde_json::json!({
@@ -6954,6 +6983,7 @@ async fn config_set_present_hold(
     let dedup_factor = s.dedup_factor;
     let node_thresholds = s.node_thresholds.clone();
     let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
@@ -6961,11 +6991,68 @@ async fn config_set_present_hold(
             dedup_factor,
             node_thresholds,
             present_hold_secs,
+            node_present_hold,
         },
     );
     Json(serde_json::json!({
         "status": "ok",
         "present_hold_secs": seconds,
+    }))
+}
+
+/// `GET /api/v1/config/node-present-hold` — read all per-node presence-hold
+/// overrides. Nodes not listed use the global `present_hold_secs`.
+async fn config_get_node_present_hold(State(state): State<SharedState>) -> Json<serde_json::Value> {
+    let s = state.read().await;
+    Json(serde_json::json!({
+        "global_present_hold_secs": s.present_hold_secs,
+        "node_present_hold": s.node_present_hold,
+        "description": "Per-node presence-hold window (seconds). Overrides the global hold for that node. Long for sit-still rooms, short for transit rooms.",
+    }))
+}
+
+/// `POST /api/v1/config/node-present-hold` — set one node's presence-hold window.
+///
+/// Body: `{ "node_id": <u8>, "seconds": <f64> }`. Clamped 0.0–600.0. Persisted.
+async fn config_set_node_present_hold(
+    State(state): State<SharedState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let node_id = match body.get("node_id").and_then(|v| v.as_u64()) {
+        Some(id) => id as u8,
+        None => {
+            return Json(serde_json::json!({
+                "status": "error",
+                "error": "missing or invalid node_id",
+            }));
+        }
+    };
+    let seconds = body
+        .get("seconds")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(45.0)
+        .clamp(0.0, 600.0);
+    let mut s = state.write().await;
+    s.node_present_hold.insert(node_id, seconds);
+    let data_dir = s.data_dir.clone();
+    let dedup_factor = s.dedup_factor;
+    let node_thresholds = s.node_thresholds.clone();
+    let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
+    drop(s);
+    save_runtime_config(
+        &data_dir,
+        &RuntimeConfig {
+            dedup_factor,
+            node_thresholds,
+            present_hold_secs,
+            node_present_hold,
+        },
+    );
+    Json(serde_json::json!({
+        "status": "ok",
+        "node_id": node_id,
+        "seconds": seconds,
     }))
 }
 
@@ -7004,6 +7091,7 @@ async fn config_set_ground_truth(
     let data_dir = s.data_dir.clone();
     let node_thresholds = s.node_thresholds.clone();
     let present_hold_secs = s.present_hold_secs;
+    let node_present_hold = s.node_present_hold.clone();
     drop(s);
     save_runtime_config(
         &data_dir,
@@ -7011,6 +7099,7 @@ async fn config_set_ground_truth(
             dedup_factor: clamped,
             node_thresholds,
             present_hold_secs,
+            node_present_hold,
         },
     );
     Json(serde_json::json!({
